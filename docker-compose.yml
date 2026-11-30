@@ -1,0 +1,25 @@
+services:
+  inference:
+    build: .
+    image: tiny-paged-kv-inference:latest
+    ports:
+      - "8000:8000"
+    environment:
+      # 模型（固定随机权重，种子可复现）
+      MODEL_VOCAB_SIZE: "64"
+      MODEL_DIM: "32"
+      MODEL_N_LAYERS: "2"
+      MODEL_N_HEADS: "2"
+      MODEL_MLP_HIDDEN: "64"
+      MODEL_MAX_POS: "128"
+      MODEL_SEED: "1234"
+      # 分页 KV 缓存：每页槽位数与物理页总数（页数上限）
+      CACHE_PAGE_SIZE: "4"
+      CACHE_MAX_PAGES: "16"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/state', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 5s

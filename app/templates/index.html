@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>微型因果模型 · 分页 KV 缓存演示</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+<header>
+  <h1>微型因果模型 · 分页 KV 缓存多分支推理</h1>
+  <p class="subtitle">固定权重 · 纯 NumPy · 定长页共享前缀 · 写时复制 · 仅回收无人引用的页</p>
+</header>
+
+<section class="panel" id="config-panel">
+  <h2>模型 / 缓存配置</h2>
+  <div id="config-info" class="config-grid">加载中…</div>
+</section>
+
+<section class="panel">
+  <h2>创建分支</h2>
+  <form id="create-form">
+    <label>提示词 token ID（逗号或空格分隔）
+      <input type="text" id="prompt-input" placeholder="例如：1, 2, 3" value="1, 2, 3" />
+    </label>
+    <label>分支数量
+      <input type="number" id="branch-count" min="1" max="8" value="2" />
+    </label>
+    <button type="submit">创建并共享前缀</button>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>物理页占用（实际缓存总页数）</h2>
+  <div id="cache-summary"></div>
+  <div id="frames" class="frames"></div>
+</section>
+
+<section class="panel">
+  <h2>分支列表</h2>
+  <div class="toolbar">
+    <button id="refresh-btn" type="button">刷新状态</button>
+    <button id="reset-btn" type="button" class="danger">重置全部</button>
+  </div>
+  <div id="branches"></div>
+</section>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
