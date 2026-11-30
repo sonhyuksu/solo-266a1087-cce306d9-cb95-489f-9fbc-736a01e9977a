@@ -155,6 +155,9 @@ async function doAppend(id, card) {
   try {
     const data = await callApi("POST", `/api/branches/${id}/append`, { token_ids: ids });
     showToast(`分支 #${id} 追加成功，当前长度 ${data.branch.length}`, "success");
+    // 连续续写：清空输入并保留焦点，避免每次手动清空
+    input.value = "";
+    input.focus();
     renderCache(data.state);
     renderBranches(data.state);
   } catch (err) {

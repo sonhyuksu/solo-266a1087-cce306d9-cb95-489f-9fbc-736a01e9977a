@@ -101,7 +101,7 @@ class TinyCausalLM:
 
     def _attention(self, q: np.ndarray, k: np.ndarray, v: np.ndarray,
                    q_positions: np.ndarray, kv_positions: np.ndarray) -> np.ndarray:
-        """因果多头注意力。
+        """因果多头注意力（一次性 softmax，供 prefill / 校验使用）。
 
         q: (Q, H, Dh)，k/v: (K, H, Dh)，位置参数分别给出 query/key 的序列位置。
         返回 (Q, H, Dh)。
@@ -114,6 +114,47 @@ class TinyCausalLM:
         weights = _softmax(scores, axis=-1)
         out = np.einsum("hqk,khd->qhd", weights, v)
         return out.astype(np.float32)
+
+    def _streaming_attention(self, q: np.ndarray, chunk_provider) -> np.ndarray:
+        """对分块 KV 做流式因果注意力（在线 softmax，FlashAttention 风格）。
+
+        ``q`` 形状 (1, H, Dh)，对应单个解码位置；``chunk_provider()`` 每次调用
+        返回一个新的迭代器，按逻辑顺序产出该层的历史 KV 数据块
+        ``(k_chunk (f,H,Dh), v_chunk (f,H,Dh))``，数据块可以直接是分页缓存的
+        帧视图——本方法不会拼接、复制整段历史。
+
+        两遍扫描：第一遍求全局最大值与归一化分母，第二遍累加输出。所有临时
+        数组的规模只取决于 *单块* 槽位数与头数，与历史总页数无关。
+
+        因果性由调用方保证：分页解码只会读到位置不晚于当前 query 的 KV，
+        因此块内无需再施加掩码。
+
+        累加器使用 float64，把分块求和的舍入误差压到远低于 1e-5 的等价容差。
+        """
+        dh = self.cfg.head_dim
+        scale = 1.0 / math.sqrt(dh)
+        n_heads = self.cfg.n_heads
+        q64 = q.astype(np.float64)
+
+        # ---- 第一遍：流式求每头全局最大值 m 与 softmax 分母 l ----
+        m = np.full(n_heads, -np.inf, dtype=np.float64)
+        l = np.zeros(n_heads, dtype=np.float64)
+        for k, _v in chunk_provider():
+            scores = np.einsum("qhd,khd->hqk", q64, k.astype(np.float64)) * scale
+            chunk_max = scores.max(axis=-1)  # (H,1)
+            m_new = np.maximum(m, chunk_max[:, 0])
+            # 旧分母按最大值的变化量重新缩放，再加上本块的贡献
+            l = l * np.exp(m - m_new) + np.exp(scores[:, 0, :] - m_new[:, None]).sum(axis=-1)
+            m = m_new
+
+        # ---- 第二遍：用固定的 (m, l) 流式累加加权 V ----
+        acc = np.zeros((n_heads, dh), dtype=np.float64)
+        for _k, v in chunk_provider():
+            scores = np.einsum("qhd,khd->hqk", q64, _k.astype(np.float64)) * scale
+            weights = np.exp(scores[:, 0, :] - m[:, None]) / l[:, None]  # (H,f)
+            acc += np.einsum("hf,fhd->hd", weights, v.astype(np.float64))
+
+        return acc.astype(np.float32)[None]  # (1, H, Dh)
 
     def _transformer_block(self, x: np.ndarray, q_positions: np.ndarray,
                            kv_positions: np.ndarray, layer: int,
@@ -134,6 +175,38 @@ class TinyCausalLM:
             k_all, v_all = k, v
 
         attn = self._attention(q, k_all, v_all, q_positions, kv_positions)
+        attn = attn.reshape(attn.shape[0], c.dim) @ self.w[p + "Wo"]
+        x = x + attn
+
+        h2 = _layer_norm(x, self.w[p + "ln2_g"], self.w[p + "ln2_b"])
+        mlp = _gelu(h2 @ self.w[p + "W1"] + self.w[p + "b1"])
+        mlp = mlp @ self.w[p + "W2"] + self.w[p + "b2"]
+        x = x + mlp
+        return x, k, v
+
+    def _paged_transformer_block(self, x: np.ndarray, layer: int,
+                                 kv_reader) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """运行一层 Transformer，历史 KV 由分页读取器流式提供。
+
+        ``kv_reader``：可零参调用并返回新迭代器的对象，迭代器按物理帧产出
+        ``(k_view, v_view)``（视图直接指向帧池，不复制历史）。
+        返回 ``(输出, 本层新 K (1,H,Dh), 本层新 V (1,H,Dh))``。
+        """
+        c = self.cfg
+        p = f"l{layer}_"
+        h = _layer_norm(x, self.w[p + "ln1_g"], self.w[p + "ln1_b"])
+        q = self._split_heads(h @ self.w[p + "Wq"])
+        k = self._split_heads(h @ self.w[p + "Wk"])
+        v = self._split_heads(h @ self.w[p + "Wv"])
+
+        # 历史块（分页视图）+ 当前 token 的 K/V 一并纳入流式注意力。
+        # 仅拼接这一个新 token 的单槽小块，历史 KV 始终不复制、不拼接。
+        def chunk_provider():
+            for hk, hv in kv_reader():
+                yield hk, hv
+            yield k, v
+
+        attn = self._streaming_attention(q, chunk_provider)
         attn = attn.reshape(attn.shape[0], c.dim) @ self.w[p + "Wo"]
         x = x + attn
 
@@ -191,6 +264,31 @@ class TinyCausalLM:
             kv_pos = np.arange(t + 1, dtype=np.int64)
             x, k, v = self._transformer_block(
                 x, q_pos, kv_pos, layer, past_k, past_v)
+            new_kv.append((k[0], v[0]))
+        return self._head(x)[0], new_kv
+
+    def decode_step_paged(self, token_id: int, position: int, kv_readers):
+        """分页增量解码：历史 KV 直接按物理帧流式读取，不拼接大数组。
+
+        ``kv_readers`` 为每层一个 *读取器工厂*（零参可调用，调用后返回新的
+        帧迭代器），帧视图只暴露各帧 ``fill`` 内的有效槽位——未填满的共享
+        末页同样按实际填充读取。注意力经在线 softmax 分块计算，历史 KV
+        副本与注意力分数临时空间均不随历史页数增长。
+
+        返回 ``(logits (V,), new_kv)``，new_kv 为每层 ``(k, v)``，形状
+        ``(H, Dh)``，由引擎暂存并在整次追加成功后写入分页缓存。
+        """
+        if not (0 <= int(token_id) < self.cfg.vocab_size):
+            raise ValueError(f"token id 越界: {token_id}")
+        if position >= self.cfg.max_pos:
+            raise ValueError("序列超过 max_pos")
+        ids = np.array([token_id], dtype=np.int64)
+        q_pos = np.array([position], dtype=np.int64)
+        x = self._embed(ids, q_pos)
+        new_kv: list[tuple[np.ndarray, np.ndarray]] = []
+        for layer in range(self.cfg.n_layers):
+            x, k, v = self._paged_transformer_block(
+                x, layer, kv_readers[layer])
             new_kv.append((k[0], v[0]))
         return self._head(x)[0], new_kv
 

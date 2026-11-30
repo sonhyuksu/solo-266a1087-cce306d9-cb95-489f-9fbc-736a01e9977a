@@ -3,8 +3,13 @@
 引擎把固定权重模型与分页 KV 缓存结合起来：
 
 * 同一提示词一次 prefill，产生的物理帧在所有新分支间共享；
-* 分支追加 token 时复用已有缓存做增量解码；
+* 分支追加 token 时复用已有缓存做 *分页流式* 增量解码：历史 KV 由
+  ``LayerKVReader`` 直接按物理帧零拷贝读取，在线 softmax 分块计算注意力，
+  历史 KV 副本与注意力分数临时空间均不随历史页数增长；
+* 一次追加多个 token 时，每个解码位置只关注本分支各页的有效槽位与截至该
+  位置的新 token（未满共享末页按实际填充读取）；
 * 整次追加先做容量预检，物理页放不下则整次拒绝（CacheFullError），分支进度不变；
+* 解码完成前不写入页池，因此解码中途报错时分支序列、预测与页池占用保持原样；
 * 关闭分支仅回收引用计数归零的物理帧，可立即被其他分支的追加使用。
 
 所有公开方法内部持有同一把锁，适配 Flask 多线程部署。
@@ -136,7 +141,7 @@ class InferenceEngine:
             return created
 
     # ------------------------------------------------------------------ #
-    # 追加续写：复用缓存做增量解码，整次容量预检，失败则进度不变
+    # 追加续写：分页流式增量解码，整次容量预检，失败则进度不变
     # ------------------------------------------------------------------ #
     def append_tokens(self, branch_id: int, new_ids) -> dict:
         ids = self._validate_ids(new_ids, "tokens")
@@ -159,31 +164,59 @@ class InferenceEngine:
                     f"当前仅剩 {self.cache.free_pages} 个")
                 raise CacheFullError(need, self.cache.free_pages)
 
-            # 逐 token 增量解码，先收集结果，全部成功后再写入分页缓存
-            staged: list[tuple[int, np.ndarray, list]] = []
-            past_kv = self.cache.gather(b.page_table)
-            for tid in ids:
-                position = b.length + len(staged)
-                logits, new_kv = self.model.decode_step(tid, position, past_kv)
-                # 把本 token 的 KV 拼到工作副本上，供后续 token 注意力使用
-                past_kv = [
-                    (np.concatenate([k, nk[None]], axis=0),
-                     np.concatenate([v, nv[None]], axis=0))
-                    for (k, v), (nk, nv) in zip(past_kv, new_kv)
-                ]
-                staged.append((tid, logits, new_kv))
-
-            kv_arrays = [
-                (np.stack([s[2][layer][0] for s in staged], axis=0),
-                 np.stack([s[2][layer][1] for s in staged], axis=0))
-                for layer in range(self.cfg.n_layers)
+            # 逐 token 分页增量解码：
+            # * 历史 KV 始终通过帧读取器直接访问物理页，不拼接、不复制，
+            #   临时数组空间只与单页槽位/本次新增 token 数有关，不随历史页数增长；
+            # * 本步新 KV 仅暂存在有界小缓冲里，全部解码成功后才写入页池。
+            #   因此解码中途任何异常都不会改动分支序列、预测与页池占用。
+            n_new = len(ids)
+            staged_k = [
+                np.empty((n_new, self.cfg.n_heads, self.cfg.head_dim),
+                         dtype=np.float32)
+                for _ in range(self.cfg.n_layers)
             ]
-            self.cache.append(b.page_table, kv_arrays)
+            staged_v = [
+                np.empty((n_new, self.cfg.n_heads, self.cfg.head_dim),
+                         dtype=np.float32)
+                for _ in range(self.cfg.n_layers)
+            ]
+            staged_logits: list[np.ndarray] = []
+            base_len = b.length
+            for step, tid in enumerate(ids):
+                position = base_len + step
+
+                # 每层一个读取器工厂：历史帧零拷贝视图 + 截至当前位置的新 KV 块。
+                # 新块只含本次已经算出的 step 个 token，规模受本次追加量约束。
+                def make_reader(layer: int):
+                    def provider():
+                        for hk, hv in self.cache.layer_reader(
+                                b.page_table, layer):
+                            yield hk, hv
+                        if step > 0:
+                            yield (staged_k[layer][:step],
+                                   staged_v[layer][:step])
+                    return provider
+
+                kv_readers = [make_reader(layer)
+                              for layer in range(self.cfg.n_layers)]
+                logits, new_kv = self.model.decode_step_paged(
+                    tid, position, kv_readers)
+                for layer, (nk, nv) in enumerate(new_kv):
+                    staged_k[layer][step] = nk
+                    staged_v[layer][step] = nv
+                staged_logits.append(logits)
+
+            # 全部 token 解码成功后才一次性写入分页缓存（含必要的 COW）
+            self.cache.append(
+                b.page_table,
+                [(staged_k[layer], staged_v[layer])
+                 for layer in range(self.cfg.n_layers)],
+            )
 
             b.tokens.extend(ids)
             b.length += len(ids)
             b.append_count += 1
-            b.last_logits = staged[-1][1].copy()
+            b.last_logits = staged_logits[-1].copy()
             b.last_refused = None
             b.history.append({
                 "seq": b.append_count,

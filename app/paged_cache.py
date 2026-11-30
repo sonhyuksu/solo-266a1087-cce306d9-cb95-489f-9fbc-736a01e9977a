@@ -29,6 +29,45 @@ class CacheFullError(RuntimeError):
         self.available = available
 
 
+class LayerKVReader:
+    """按页表逐帧零拷贝读取某一层历史 K/V 的可迭代对象。
+
+    每次迭代产出 ``(k_view, v_view)``，形状分别为
+    ``(f, n_heads, head_dim)``，``f`` 为该物理帧当前的有效填充槽位数
+    （末帧可能小于 ``page_size``）。视图是帧池数组的切片视图而非副本，
+    因此无论分支历史有多少页，读历史都不会产生随页数增长的临时 KV 数组。
+    """
+
+    __slots__ = ("cache", "page_table", "layer")
+
+    def __init__(self, cache: "PagedKVCache", page_table, layer: int):
+        self.cache = cache
+        self.page_table = page_table
+        self.layer = layer
+
+    @property
+    def n_valid(self) -> int:
+        """页表覆盖的有效历史槽位总数（只计各帧实际填充量）。"""
+        return int(sum(self.cache.fill[fid] for fid in self.page_table))
+
+    def __iter__(self):
+        layer = self.layer
+        store_k = self.cache.k_store
+        store_v = self.cache.v_store
+        fill = self.cache.fill
+        for fid in self.page_table:
+            f = int(fill[fid])  # 未满共享末页只暴露实际填充的槽位
+            yield store_k[fid, layer, :f], store_v[fid, layer, :f]
+
+    def materialize(self):
+        """复制并拼出完整 (K, V)，仅供测试/校验使用（空间随历史增长）。"""
+        ks, vs = [], []
+        for k, v in self:
+            ks.append(k)
+            vs.append(v)
+        return np.concatenate(ks, axis=0), np.concatenate(vs, axis=0)
+
+
 class PagedKVCache:
     def __init__(self, n_layers: int, n_heads: int, head_dim: int,
                  page_size: int, max_pages: int):
@@ -187,8 +226,23 @@ class PagedKVCache:
             written += take
         return page_table
 
+    def layer_reader(self, page_table, layer: int) -> "LayerKVReader":
+        """返回该页表在指定层上的 *零拷贝* KV 读取器。
+
+        读取器逐物理帧产出 ``(k_view, v_view)`` 视图，视图直接指向帧池内存，
+        不拼接、不复制历史 KV；每帧只按 ``fill`` 暴露有效槽位，因此未填满的
+        共享末页也严格按实际填充量读取。临时空间只与单个物理页大小有关，
+        与分支历史页数无关。
+        """
+        return LayerKVReader(self, page_table, layer)
+
     def gather(self, page_table):
-        """按页表逻辑顺序拼出每层完整的 (K, V)，用于增量注意力计算。"""
+        """按页表逻辑顺序拼出每层完整的 (K, V)。
+
+        历史实现，仅保留给测试与校验使用：它会复制整段历史 KV，空间随历史
+        页数线性增长，**追加续写的生产路径不得调用**，生产路径使用
+        :meth:`layer_reader` 做流式分页注意力。
+        """
         k_parts = [[] for _ in range(self.n_layers)]
         v_parts = [[] for _ in range(self.n_layers)]
         for fid in page_table:
